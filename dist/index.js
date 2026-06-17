@@ -202,8 +202,14 @@ const PayBillSchema = zod_1.z.object({
         .string()
         .optional()
         .describe("Saved payment method ID (uses default if omitted)"),
+    confirm: zod_1.z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe("SAFETY GATE. Must be explicitly true to actually submit the payment and move real money. " +
+        "When omitted or false (the default), a PREVIEW is returned and NO payment is submitted."),
 });
-async function payBill(amount, paymentMethodId) {
+async function payBill(amount, paymentMethodId, confirm) {
     return withBrowser(async (page) => {
         await page.goto("https://customer.xfinity.com/#/billing/payment", {
             waitUntil: "networkidle",
@@ -236,6 +242,19 @@ async function payBill(amount, paymentMethodId) {
             if (methodSelect)
                 await methodSelect.click();
         }
+        // SAFETY GATE: do NOT submit unless the caller explicitly confirmed.
+        // The amount is filled so the caller can review, but the payment is held.
+        if (confirm !== true) {
+            return JSON.stringify({
+                success: false,
+                preview: true,
+                action: "pay_bill",
+                amount,
+                paymentMethodId: paymentMethodId ?? "default",
+                message: "PREVIEW only: payment amount was filled but the payment was NOT submitted and no money moved. " +
+                    "To actually pay this bill, call pay_bill again with confirm:true.",
+            });
+        }
         // Click submit / confirm
         const submitBtn = await page.$('button[type="submit"], button:has-text("Submit"), button:has-text("Pay Now"), button:has-text("Confirm")');
         if (!submitBtn) {
@@ -247,15 +266,27 @@ async function payBill(amount, paymentMethodId) {
         }
         await submitBtn.click();
         await page.waitForTimeout(3000);
-        // Check for confirmation
+        // VERIFY-OR-FAIL-LOUD: read a REAL on-page confirmation before reporting
+        // success. Do not claim success (and do not fabricate a confirmation) when
+        // none can be read \u2014 the payment status is then UNKNOWN.
         const confirmationEl = await page.$('[class*="confirmation"], [class*="success"], [data-testid*="confirmation"]');
         const confirmationText = confirmationEl
-            ? await confirmationEl.innerText()
+            ? (await confirmationEl.innerText())?.trim()
             : "";
+        if (!confirmationText) {
+            return JSON.stringify({
+                success: false,
+                amount,
+                error: "Submit was clicked but NO payment confirmation could be read from the page. " +
+                    "Payment status is UNKNOWN \u2014 it may or may not have gone through. " +
+                    "Verify in your Xfinity billing history before retrying to avoid a double payment.",
+                timestamp: new Date().toISOString(),
+            });
+        }
         return JSON.stringify({
             success: true,
             amount,
-            confirmation: confirmationText || "Payment submitted successfully.",
+            confirmation: confirmationText,
             timestamp: new Date().toISOString(),
         });
     });
@@ -443,7 +474,7 @@ const TOOLS = [
     },
     {
         name: "pay_bill",
-        description: "Make a one-time payment toward the Xfinity bill. Uses the default saved payment method unless a specific payment method ID is provided.",
+        description: "Make a one-time payment toward the Xfinity bill. SAFETY: by default this returns a PREVIEW only and does NOT submit a payment. You MUST pass confirm:true to actually submit the payment. CAUTION: this moves real money.",
         inputSchema: {
             type: "object",
             properties: {
@@ -454,6 +485,10 @@ const TOOLS = [
                 paymentMethodId: {
                     type: "string",
                     description: "ID of a saved payment method to use (optional, uses default if omitted)",
+                },
+                confirm: {
+                    type: "boolean",
+                    description: "SAFETY GATE. Must be explicitly true to actually submit the payment. Defaults to false (preview only, no money moves).",
                 },
             },
             required: ["amount"],
@@ -527,7 +562,7 @@ server.setRequestHandler(types_js_1.CallToolRequestSchema, async (request) => {
                 break;
             case "pay_bill": {
                 const parsed = PayBillSchema.parse(args);
-                result = await payBill(parsed.amount, parsed.paymentMethodId);
+                result = await payBill(parsed.amount, parsed.paymentMethodId, parsed.confirm);
                 break;
             }
             case "get_bill_history": {
